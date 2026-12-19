@@ -10,12 +10,12 @@
 #   GND                -> GND
 #
 # 使用：
-#   1. 改下面的 SSID / PASSWORD 为你的WiFi名和密码
-#   2. 用 Thonny（或 ampy/mpremote）把本文件作为 main.py 烧进 ESP32，复位运行
-#   3. ESP32 的USB调试串口会打印获取到的 IP，例如  192.168.1.123
-#   4. 上位机"链路"选 网络TCP，地址填  <那个IP>:8888
-#   5. 若WiFi连不上，ESP32 自动开热点： 名 FC-BRIDGE / 密码 12345678，
-#      电脑连上该热点后地址填 192.168.4.1:8888
+#   1. 用 Thonny（或 ampy/mpremote）把本文件作为 main.py 烧进 ESP32，复位运行
+#   2. ESP32 上电自动开热点：  名 FC-BRIDGE / 密码 12345678
+#   3. 电脑连接该热点，上位机"链路"选 网络TCP，地址填  192.168.4.1:8888
+#
+# 可选：如果想让 ESP32 同时连路由器（局域网内其他设备也能访问），
+#       把下面的 USE_STA 改为 True 并填 SSID/PASSWORD，热点和STA会同时工作
 #
 # 说明：
 #   - 纯字节透传，不解析协议；帧头/帧尾/校验由两端软件自己负责
@@ -30,10 +30,11 @@ import uselect
 import machine
 
 # ---------- 按需修改 ----------
+USE_STA   = False         # True=同时连路由器；False=只开热点（默认）
 SSID      = "你的WiFi名"
 PASSWORD  = "你的WiFi密码"
 TCP_PORT  = 8888          # 上位机连接的端口
-AP_NAME   = "FC-BRIDGE"   # WiFi连不上时自动开启的热点名
+AP_NAME   = "FC-BRIDGE"   # 热点名
 AP_PASS   = "12345678"    # 热点密码（至少8位）
 # ----------------------------
 
@@ -128,19 +129,24 @@ def serve_once(server_sock):
 
 
 def main():
-    sta = wifi_connect()
-    if sta is None:
-        start_ap()                     # 热点模式也能用：电脑直连ESP32热点
+    # 热点模式（默认）：ESP32 自己开热点，电脑直连它
+    ap_ip = start_ap()
+    sta = None
+    if USE_STA:
+        sta = wifi_connect()       # 可选：同时连路由器（AP+STA 共存）
+        if sta is None:
+            print("STA连接失败，仅热点模式继续")
 
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     s.bind(("0.0.0.0", TCP_PORT))
     s.listen(1)
-    print("TCP服务器已就绪，端口", TCP_PORT)
+    print("TCP服务器已就绪: %s:%d （热点模式下电脑连上热点后填 %s:%d）"
+          % (ap_ip, TCP_PORT, ap_ip, TCP_PORT))
 
     while True:
         try:
-            # WiFi掉线检测与重连
+            # 可选STA模式下掉线自动重连
             if sta is not None and not sta.isconnected():
                 print("WiFi掉线，重连中...")
                 sta = wifi_connect()
