@@ -85,6 +85,11 @@ LOG_VERBOSE = True
 # 轻推按摇杆偏转量成比例变慢。
 GAMEPAD_THROTTLE_RATE = 100.0
 
+# 手柄姿态通道（俯仰/横滚/偏航）的杆量量化档位（度）：
+# 推杆时目标角只会落在 0、±2、±4…的整档上（阶梯响应），便于调参时观察阶跃；
+# 设为 0 表示不量化（模拟量直映射）。仅作用于手柄，不影响手动滑块/步进按钮。
+GAMEPAD_ANGLE_STEP = 2.0
+
 # ===== 控制角量程（单位：度）=====
 # 俯仰、横滚和偏航三个角度最大均为 ±30°。
 PITCH_CMD_MAX = 30.0
@@ -1447,6 +1452,14 @@ class MainWindow(QMainWindow):
         yaw = st["left_x"] * YAW_CMD_MAX_OFFSET
         pitch = st["right_y"] * PITCH_CMD_MAX
         roll = st["right_x"] * ROLL_CMD_MAX
+
+        # 杆量量化：目标角按 GAMEPAD_ANGLE_STEP 一档跳变（阶梯响应）
+        if GAMEPAD_ANGLE_STEP > 0:
+            yaw = round(yaw / GAMEPAD_ANGLE_STEP) * GAMEPAD_ANGLE_STEP
+            pitch = round(pitch / GAMEPAD_ANGLE_STEP) * GAMEPAD_ANGLE_STEP
+            roll = round(roll / GAMEPAD_ANGLE_STEP) * GAMEPAD_ANGLE_STEP
+            # 消除 -0.0 显示
+            yaw, pitch, roll = (0.0 if abs(v) < 1e-9 else v for v in (yaw, pitch, roll))
 
         # 油门采用"增量式"：
         #   左摇杆上推 -> 按速率增加；下拉 -> 按速率减少；回中 -> 保持当前值不变（松手锁住）
