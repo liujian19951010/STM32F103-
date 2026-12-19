@@ -958,6 +958,7 @@ class MainWindow(QMainWindow):
         self._gpad_prev = {}
         self._last_gpad_warn = 0.0
         self._gpad_glitch_reported = 0   # 已上报的毛刺拦截数（只在增加时写日志）
+        self._gpad_manual_hold = False   # 手动保持：用户改过面板后暂停手柄覆盖，直到摇杆离开中位
         self._throttle = 0.0        # 手柄增量式油门的当前值（%）
         self._gpad_last_ts = 0.0    # 上次手柄轮询时刻（用于算积分步长dt）
 
@@ -1452,9 +1453,16 @@ class MainWindow(QMainWindow):
             self._throttle += st["left_y"] * GAMEPAD_THROTTLE_RATE * dt
             self._throttle = max(0.0, min(100.0, self._throttle))   # 限幅到 0~100%
 
-        # 静默更新面板：不触发额外发送，发送统一交给 send_timer 按设定频率节流
-        for panel, val in ((self.throttle_panel, self._throttle), (self.yaw_panel, yaw),
-                           (self.pitch_panel, pitch), (self.roll_panel, roll)):
+        # 静默更新面板：不触发额外发送，发送统一交给 send_timer 按设定频率节流。
+        # 手动保持中且摇杆仍在回中位 -> 不覆盖俯仰/横滚/偏航，只刷新油门显示；
+        # 任一姿态摇杆离开中位 -> 立即恢复手柄接管（"回中归零"语义不丢失）
+        if self._gpad_manual_hold and pitch == 0.0 and roll == 0.0 and yaw == 0.0:
+            panel_vals = ((self.throttle_panel, self._throttle),)
+        else:
+            self._gpad_manual_hold = False
+            panel_vals = ((self.throttle_panel, self._throttle), (self.yaw_panel, yaw),
+                          (self.pitch_panel, pitch), (self.roll_panel, roll))
+        for panel, val in panel_vals:
             panel.blockSignals(True)
             panel.set_value(val)
             panel.blockSignals(False)
@@ -1467,6 +1475,7 @@ class MainWindow(QMainWindow):
                     and self._current_values() != self._last_sent_values):
                 self._send_frame()
 
+        hold_note = "   🔒手动保持(动摇杆接管)" if self._gpad_manual_hold else ""
         self.gpad_status.setText(
             f"手柄: {gp.name}   俯仰{pitch:+.1f}° 横滚{roll:+.1f}° "
             f"偏航{yaw:+.1f}° 油门{self._throttle:.0f}%")
@@ -1623,6 +1632,10 @@ class MainWindow(QMainWindow):
         # 手动拖动滑块（或键盘/按钮）时，同步"增量油门的内部值"，
         # 这样手改油门后，手柄再推动也会从手动值继续加减，不会打架
         self._throttle = self.throttle_panel.value()
+        # 手柄开启时用户手动改了姿态面板（步进/归零/输入框/滑块）：
+        # 暂停手柄对该面板的覆盖，保留手动值；摇杆再次离开中位时恢复接管
+        if self.sender() in (self.pitch_panel, self.roll_panel, self.yaw_panel):
+            self._gpad_manual_hold = True
         # 通道值变化时立即发送一帧
         self._send_frame()
 
