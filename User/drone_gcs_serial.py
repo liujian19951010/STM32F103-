@@ -98,10 +98,13 @@ ROLL_CMD_MAX = 30.0
 YAW_CMD_MAX_OFFSET = 30.0
 
 # "仅变化时发送"模式下，长时间没有变化时补发心跳的间隔（秒）。
+# 取 2 秒：上行控制帧在 LoRa 上偶发整窗丢失时（界面上行丢帧不可见！），
+#          最多 2 秒后心跳就把真实值补上，避免飞控目标值卡死在旧指令上。
 # 注意：这个值必须【小于】飞控的失控保护时间（PID.c 里的 PID_FAILSAFE_MS），
 #       否则飞控会在两次心跳之间误判"指令丢失"而把油门归零。
-#       当前飞控 PID_FAILSAFE_MS = 40000ms(40秒)，这里用 30 秒，留了 1.33 倍余量。
-SEND_HEARTBEAT_S = 30.0
+#       当前飞控 PID_FAILSAFE_MS = 40000ms(40秒)，2 秒心跳留了 20 倍余量，
+#       即使连丢几帧心跳也远不会触发失控保护。
+SEND_HEARTBEAT_S = 2.0
 
 # 手柄模式下"立即直发"的最小间隔（秒）：通道值变化且距上次发送超过该间隔时，
 # 在手柄tick里直接发一帧，不再等 send_timer 的节拍。
@@ -717,6 +720,9 @@ class GamepadReader:
         self.name = ""
         self.error = ""
         self.state = {}
+        self._axis_f = {}          # 各轴滤波状态 {"hist":[],"out":x,"hold":b}
+        self.glitch_drops = 0      # 累计拦截的轴毛刺次数（UI日志里上报）
+        self.suppress_until = 0.0  # (重)连接后此时刻前强制输出中性值（防枚举毛刺）
 
     # ---------- 打开 / 关闭 ----------
     def open(self) -> bool:
@@ -734,6 +740,9 @@ class GamepadReader:
                 return False
             self.js = pygame.joystick.Joystick(self.stick_index)
             self.js.init()
+            self._axis_f = {}      # 重新连接后清空滤波状态，避免旧样本参与
+            # (重)连接后的枚举期里 SDL 常报满幅轴值垃圾，0.3秒内一律输出中性值
+            self.suppress_until = time.time() + 0.3
             self.connected = True
             self.name = self.js.get_name()
             self.error = ""
@@ -768,6 +777,45 @@ class GamepadReader:
             return (v - deadzone) / (1.0 - deadzone)
         return (v + deadzone) / (1.0 - deadzone)
 
+    def _smooth(self, key, raw):
+        """轴值鲁棒滤波（防手柄毛刺被映射成 ±30° 指令打出去）：
+
+        1) 三选中值：滤掉孤立 1~2 帧的轴毛刺，真实打杆只多 1 帧(20ms)延迟；
+        2) 端位闸门：中值从平静(|输出|<0.3)直接跳到端位(|值|≥0.95)判定为毛刺
+           ——USB重枚举/无线瞬断时 SDL 会连续多帧报满幅轴值，死区挡不住。
+           保持态先冻结4帧、再以 0.05/帧 限速跟随：真实满杆约 0.5s 仍能到满幅，
+           而常见 100~200ms 的重枚举毛刺峰值被压到 ~9° 以内；
+        3) 计数：原始读数满幅(|raw|≥0.9)而中值平静 => 记一次毛刺（日志上报）。
+        """
+        st = self._axis_f.setdefault(key, {"hist": [], "out": 0.0, "hold": False, "n": 0})
+        hist = st["hist"]
+        hist.append(raw)
+        if len(hist) > 3:
+            del hist[0]
+        med = raw if len(hist) < 3 else sorted(hist)[1]
+        prev_out = st["out"]
+        if abs(raw) >= 0.9 and abs(med) < 0.3:
+            self.glitch_drops += 1          # 孤立满幅毛刺（中值已滤掉，这里计数）
+        if st["hold"]:
+            st["n"] += 1
+            if abs(med) >= 0.9:             # 仍钉在端位：先冻结4帧，再限速缓慢跟随
+                step = 0.0 if st["n"] <= 4 else 0.05
+                if med > prev_out:
+                    out = min(med, prev_out + step)
+                else:
+                    out = max(med, prev_out - step)
+            else:                           # 读数离开端位：恢复正常跟随
+                st["hold"] = False
+                out = med
+        elif abs(med) >= 0.95 and abs(prev_out) < 0.3:
+            st["hold"] = True               # 平静中直跳端位 => 判定为毛刺
+            st["n"] = 0
+            out = prev_out                  # 本帧冻结在平静值
+        else:
+            out = med
+        st["out"] = out
+        return out
+
     def poll(self):
         """刷新并返回一帧状态 dict；断开或异常返回 None"""
         if self.js is None or not HAS_PYGAME:
@@ -779,18 +827,26 @@ class GamepadReader:
                 self.js = None
                 return None
 
+            if time.time() < self.suppress_until:
+                # (重)连接后的枚举期：轴值/按键都可能是满幅垃圾，强制输出中性值
+                st = {"left_x": 0.0, "left_y": 0.0, "right_x": 0.0,
+                      "right_y": 0.0, "lt": 0.0, "rt": 0.0}
+                for name in GAMEPAD_BUTTONS:
+                    st[name] = False
+                return st
+
             dz = self.deadzone
             n = self.js.get_numaxes()
-            left_x = self.js.get_axis(0)
-            left_y = -self.js.get_axis(1)      # Y轴向上为负，取反后上=+1
+            left_x = self._smooth("lx", self.js.get_axis(0))
+            left_y = -self._smooth("ly", self.js.get_axis(1))  # Y轴向上为负，取反后上=+1
             if n >= 6:
-                right_x = self.js.get_axis(2)
-                right_y = -self.js.get_axis(3)
+                right_x = self._smooth("rx", self.js.get_axis(2))
+                right_y = -self._smooth("ry", self.js.get_axis(3))
                 lt = max(0.0, min(1.0, (self.js.get_axis(4) + 1.0) / 2.0))
                 rt = max(0.0, min(1.0, (self.js.get_axis(5) + 1.0) / 2.0))
             elif n >= 3:
-                right_x = self.js.get_axis(3) if n >= 4 else 0.0
-                right_y = -self.js.get_axis(4) if n >= 5 else 0.0
+                right_x = self._smooth("rx", self.js.get_axis(3)) if n >= 4 else 0.0
+                right_y = -self._smooth("ry", self.js.get_axis(4)) if n >= 5 else 0.0
                 z = self.js.get_axis(2)
                 lt, rt = max(0.0, z), max(0.0, -z)
             else:
@@ -867,6 +923,7 @@ class MainWindow(QMainWindow):
         self.gamepad = GamepadReader()
         self._gpad_prev = {}
         self._last_gpad_warn = 0.0
+        self._gpad_glitch_reported = 0   # 已上报的毛刺拦截数（只在增加时写日志）
         self._throttle = 0.0        # 手柄增量式油门的当前值（%）
         self._gpad_last_ts = 0.0    # 上次手柄轮询时刻（用于算积分步长dt）
 
@@ -1312,12 +1369,21 @@ class MainWindow(QMainWindow):
                     self._on_log(f"手柄未连接：{gp.error}", LOG_INFO)
                     self.gpad_status.setText(f"手柄未连接（{gp.error}）")
                 return
-            self._on_log(f"手柄已连接：{gp.name}", LOG_INFO)
+            self._on_log(f"手柄已连接：{gp.name}（0.3秒内忽略轴值，防连接枚举毛刺）", LOG_INFO)
 
         st = gp.poll()
         if st is None:
             self.gpad_status.setText(f"手柄断开（{gp.error}）")
             return
+
+        # 毛刺拦截上报：滤波器拦到新的满幅轴毛刺时写一条日志
+        # （用 getattr 防御：gp 若被替换成无该属性的实现，也不能让槽函数抛异常——
+        #   PyQt5 从 C++ 回调里抛未捕获异常会直接 qFatal 退出整个程序）
+        drops = getattr(gp, "glitch_drops", 0)
+        if drops > self._gpad_glitch_reported:
+            self._gpad_glitch_reported = drops
+            self._on_log("⚠ 已拦截手柄轴毛刺 %d 次（疑似接收器/USB瞬断产生的±1.0满幅抖动）"
+                         % drops, LOG_INFO)
 
         # 本次轮询的时间步长（用于油门增量积分）
         now = time.time()
