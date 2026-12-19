@@ -450,14 +450,17 @@ void PID_SyncYawToCurrent(void)
   *           3. 偏航：外环(融合后的绝对航向) -> 内环(陀螺角速度) -> 两舵机差动（方向舵）；
   *           4. 若上位机开启了某轴的内环调试，则该轴跳过外环，目标直接作为角速度目标；
   *           5. 超过PID_FAILSAFE_MS没收到控制指令，则油门归零、姿态目标回中（失控保护）
-  *           6. PID_DIRECT_WHEN_NO_THROTTLE=1 时，油门低于起转门槛会跳过PID，
-  *              俯仰/偏航角度指令直接映射为舵机偏转，供地面调试（飞行时请设为0）
+  *           6. PID_DIRECT_WHEN_NO_THROTTLE=1 时：
+  *              - 上位机地面直控标志(DirectDebug)：三轴全直控，PID完全旁路；
+  *              - 无油门自动直控：偏航/横滚直控，但俯仰保持PID使能（地面调参观察用）；
+  *              飞行时 PID_DIRECT_WHEN_NO_THROTTLE 的直控部分请设为0
   */
 void PID_Update(float dt)
 {
 	float PitchRateSet, RollRateSet, YawRateSet;
 	float PitchSet, RollSet, YawSet, Throttle;
 	uint8_t DirectNow = 0;
+	uint8_t AutoDirect = 0;
 
 	/*-------------------- 失控保护（PID_FAILSAFE_MS 设为 0 即关闭） --------------------*/
 #if (PID_FAILSAFE_MS > 0)
@@ -476,15 +479,19 @@ void PID_Update(float dt)
 	Throttle = PID_Throttle;
 
 #if (PID_DIRECT_WHEN_NO_THROTTLE)
-	/*油门低于起转门槛：进入直控模式（地面调试用）。
-	  切换瞬间清积分和输出，避免退出直控后PID带着旧状态跳变。*/
-	DirectNow = (DirectDebug || Throttle < PID_MOTOR_MIN_THROTTLE) ? 1 : 0;
+	/*两种直控来源：
+	  1. DirectDebug（上位机地面直控标志）：三轴全直控，PID完全旁路；
+	  2. 无油门自动直控：偏航/横滚仍直控（无气流无操纵权限），但俯仰保持PID使能，
+	     方便在地面观察/整定俯仰串级的响应。
+	切换瞬间清积分和输出，避免退出直控后PID带着旧状态跳变。*/
+	AutoDirect = (Throttle < PID_MOTOR_MIN_THROTTLE) ? 1 : 0;
+	DirectNow  = (DirectDebug || AutoDirect) ? 1 : 0;
 	if (DirectNow != NoThrottleDirect)
 	{
 		PID_Reset();
 		NoThrottleDirect = DirectNow;
 	}
-	if (DirectNow)
+	if (DirectDebug)	/*手动全直控才清三轴出力；自动直控下俯仰出力由下方串级实时刷新*/
 	{
 		PID_PitchOut = 0.0f;
 		PID_RollOut = 0.0f;
@@ -493,7 +500,7 @@ void PID_Update(float dt)
 #endif
 
 #if (PID_DIRECT_WHEN_NO_THROTTLE)
-	if (!DirectNow)
+	if (!DirectDebug)	/*手动直控时跳过串级；无油门自动直控下串级仍运行（俯仰PID保持使能）*/
 #endif
 	{
 	/*-------------------- 俯仰串级 --------------------*/
@@ -587,14 +594,23 @@ void PID_Update(float dt)
 		YawDiff = PID_Limit(YawDiff, -Room, Room);
 
 #if (PID_DIRECT_WHEN_NO_THROTTLE)
-		if (DirectNow)
+		if (DirectDebug)
 		{
-			/*无油门直控：角度指令不再经过PID，直接变成舵机偏转。
+			/*手动地面直控：三轴全直控，角度指令直接变成执行器量。
 			  俯仰30° -> 两舵机同向偏30°；偏航30° -> 两舵机差动30°。
 			  横滚靠电机差速，无油门时没有权限，直接清零。*/
 			PitchDeflect = PID_Limit(PitchSet,
 			                         -PID_SERVO_MAX_DEFLECT, PID_SERVO_MAX_DEFLECT);
 			AbsPitch = (PitchDeflect < 0.0f) ? -PitchDeflect : PitchDeflect;
+			Room = PID_SERVO_MAX_DEFLECT - AbsPitch;
+			YawOffset = PID_Wrap180(PID_YawSet - PID_YawBase);
+			YawDiff = PID_Limit(YawOffset, -Room, Room);
+			RollDiff = 0.0f;
+		}
+		else if (AutoDirect)
+		{
+			/*无油门自动直控：俯仰保持PID出力（PitchDeflect上面已按PID算好），
+			  偏航直跟航向偏移、横滚无权限清零*/
 			Room = PID_SERVO_MAX_DEFLECT - AbsPitch;
 			YawOffset = PID_Wrap180(PID_YawSet - PID_YawBase);
 			YawDiff = PID_Limit(YawOffset, -Room, Room);
