@@ -43,6 +43,7 @@ class FakeGamepad:
     """可编程手柄：直接改 state 字典即可"""
     name = "FAKE-PAD"
     error = ""
+    glitch_drops = 0
 
     def __init__(self):
         self.connected = True

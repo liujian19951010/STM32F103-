@@ -316,24 +316,58 @@ class SerialClient(QObject):
                 timeout=0.05,
                 write_timeout=1.0,
             )
-            s.reset_input_buffer()
-            s.reset_output_buffer()
-            self.ser = s
-            self._running = True
-            self._rx_buf = bytearray()
-            self._reset_counters()
-            self._recv_thread = threading.Thread(target=self._recv_loop, daemon=True)
-            self._recv_thread.start()
-            self.connected_changed.emit(True)
-            self.status_changed.emit(f"已连接: {port} @ {baud}")
-            self._log(f"串口打开成功：{port} @ {baud}，等待飞控数据...")
+            self._finish_open(s, f"已连接: {port} @ {baud}",
+                              f"串口打开成功：{port} @ {baud}，等待飞控数据...")
         except Exception as e:
-            self.ser = None
-            self.connected_changed.emit(False)
-            self.status_changed.emit(f"打开串口失败: {e}")
-            self._log(f"打开串口失败：{type(e).__name__}: {e}")
+            self._open_fail(e, "串口")
+
+    def connect_tcp(self, host: str, port: int):
+        """通过ESP32 WiFi桥连接飞控：PC --TCP--> ESP32 --UART2(GPIO16/17)--> 飞控。
+
+        用 pyserial 的 socket:// 句柄：read/write/is_open 接口与串口完全一致，
+        解析、发送、看门狗等其余逻辑零改动。
+        """
+        self.disconnect()
+        self._log(f"尝试连接网络桥 {host}:{port} ...")
+        try:
+            s = serial.serial_for_url("socket://%s:%d" % (host, int(port)),
+                                      timeout=0.05, write_timeout=1.0)
+            self._finish_open(s, f"已连接网络桥: {host}:{port}",
+                              f"网络桥连接成功：{host}:{port}，等待飞控数据...")
+        except Exception as e:
+            self._open_fail(e, "网络桥")
+
+    def _finish_open(self, s, status_msg: str, log_msg: str):
+        try:
+            s.reset_input_buffer()
+        except Exception:
+            pass                      # socket:// 等句柄可能不支持清缓冲，忽略
+        try:
+            s.reset_output_buffer()
+        except Exception:
+            pass
+        self.ser = s
+        self._running = True
+        self._rx_buf = bytearray()
+        self._reset_counters()
+        self._recv_thread = threading.Thread(target=self._recv_loop, daemon=True)
+        self._recv_thread.start()
+        self.connected_changed.emit(True)
+        self.status_changed.emit(status_msg)
+        self._log(log_msg)
+
+    def _open_fail(self, e: Exception, kind: str):
+        self.ser = None
+        self.connected_changed.emit(False)
+        self.status_changed.emit(f"连接失败: {e}")
+        self._log(f"连接失败：{type(e).__name__}: {e}")
+        if kind == "串口":
             self._log("排查建议：① 串口是否被其他程序(串口助手/另开的本程序)占用；"
                       "② 是否选错 COM 口；③ USB 转串口驱动是否安装")
+        else:
+            self._log("排查建议：① ESP32 是否已上电并连上WiFi（上电时看它的调试打印IP）；"
+                      "② IP:端口 是否填对（默认端口 8888）；"
+                      "③ 电脑与 ESP32 是否在同一 WiFi/网段")
 
     def _recv_loop(self):
         while self._running and self.ser:
@@ -970,8 +1004,23 @@ class MainWindow(QMainWindow):
 
         root = QVBoxLayout(central)
 
-        # 顶部：连接设置（串口 + 波特率）
+        # 顶部：连接设置（链路类型 + 串口 + 波特率）
         conn_box = QHBoxLayout()
+        conn_box.addWidget(QLabel("链路:"))
+        self.link_combo = QComboBox()
+        self.link_combo.addItems(["串口", "网络TCP(ESP32桥)"])
+        self.link_combo.currentIndexChanged.connect(self._on_link_mode_changed)
+        self.link_combo.setToolTip("串口：USB转TTL直连飞控。\n"
+                                   "网络TCP：PC --WiFi/TCP--> ESP32桥 --UART--> 飞控")
+        conn_box.addWidget(self.link_combo)
+        self.tcp_edit = QLineEdit("192.168.4.1:8888")
+        self.tcp_edit.setMaximumWidth(160)
+        self.tcp_edit.setToolTip("ESP32桥的 IP:端口。\n"
+                                 "ESP32上电后调试串口会打印它的IP；\n"
+                                 "若没连上WiFi会自开热点 FC-BRIDGE(密码12345678)，\n"
+                                 "电脑连该热点后填 192.168.4.1:8888")
+        self.tcp_edit.setVisible(False)
+        conn_box.addWidget(self.tcp_edit)
         conn_box.addWidget(QLabel("串口:"))
         self.port_combo = QComboBox()
         self.port_combo.setMinimumWidth(220)
@@ -1449,7 +1498,34 @@ class MainWindow(QMainWindow):
         self._on_log("检测到串口：" + ", ".join(p.device for p in ports), LOG_INFO)
 
     # ---------- 槽函数 ----------
+    def _on_link_mode_changed(self, idx: int):
+        """链路类型切换：网络模式隐藏串口选择、显示IP输入框"""
+        tcp = (idx == 1)
+        self.tcp_edit.setVisible(tcp)
+        self.port_combo.setEnabled(not tcp)
+        self.refresh_btn.setEnabled(not tcp)
+        self.autodetect_btn.setEnabled(not tcp)
+        self.baud_combo.setEnabled(not tcp)
+
     def _on_connect(self):
+        # 网络TCP模式：解析 IP:端口
+        if self.link_combo.currentIndex() == 1:
+            text = self.tcp_edit.text().strip()
+            host, _, port_s = text.partition(":")
+            try:
+                port_num = int(port_s)
+            except ValueError:
+                QMessageBox.warning(self, "错误", "网络地址格式应为 IP:端口，例如 192.168.4.1:8888")
+                return
+            self.status_label.setText("连接中...")
+            self.status_label.setStyleSheet("color:#dddddd;")
+            self._last_nodata_warn = 0.0
+            self._last_rx_frames = 0
+            self._last_rx_bytes = 0
+            self._last_sent_values = None
+            self._last_send_time = 0.0
+            self.client.connect_tcp(host.strip(), port_num)
+            return
         port = self.port_combo.currentData()
         if not port:
             QMessageBox.warning(self, "错误", "没有可用串口，请检查连接后点击刷新")
@@ -1540,6 +1616,8 @@ class MainWindow(QMainWindow):
                 self._on_log("已重发内环调试标志（保持连接前勾选状态）", LOG_INFO)
         else:
             self.status_label.setStyleSheet("color:#ff5c5c;")
+        # 重新应用链路模式的控件可用状态（断开重连后串口控件会被重新置为可用）
+        self._on_link_mode_changed(self.link_combo.currentIndex())
 
     def _on_value_changed(self, v: float):
         # 手动拖动滑块（或键盘/按钮）时，同步"增量油门的内部值"，
